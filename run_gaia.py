@@ -51,6 +51,7 @@ def web_search(query: str) -> str:
         ],
         "tools": [{"google_search": {}}],
     }
+    time.sleep(4.5)
     last_err = "Unknown error"
     for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
         for attempt in range(2):
@@ -76,7 +77,7 @@ def web_search(query: str) -> str:
                     return text or f"No web results found for '{query}'."
                 last_err = resp.text[:250]
                 if resp.status_code in (429, 503):
-                    time.sleep(2)
+                    time.sleep(45 if resp.status_code == 429 else 10)
                     continue
                 break
             except Exception as e:
@@ -163,6 +164,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
             }
         ]
     }
+    time.sleep(4.5)
     last_err = "Unknown error"
     for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
         for attempt in range(3):
@@ -222,7 +224,7 @@ def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "
 
 
 def is_valid_cached_answer(val: str) -> bool:
-    return bool(val) and val != "Unknown" and "```" not in val and "\n" not in val
+    return bool(val) and val != "Unknown" and "```" not in val and "\n" not in val and not val.lstrip().startswith("#") and "Calling tools:" not in val
 
 
 def download_task_file(task_id: str, file_name: str) -> str | None:
@@ -257,6 +259,23 @@ def save_cache(cache: dict[str, str]) -> None:
         json.dump(cache, f, indent=2, ensure_ascii=False)
 
 
+class ThrottledLiteLLMModel(LiteLLMModel):
+    def generate(self, messages, **kwargs):
+        time.sleep(4.5)
+        for attempt in range(4):
+            try:
+                return super().generate(messages, **kwargs)
+            except Exception as e:
+                err = str(e)
+                if "429" in err or "RESOURCE_EXHAUSTED" in err or "503" in err:
+                    wait = 45 if ("429" in err or "RESOURCE_EXHAUSTED" in err) else 12
+                    print(f"[RateLimit/503] Waiting {wait}s before retry ({attempt + 1}/4)...")
+                    time.sleep(wait)
+                else:
+                    raise
+        return super().generate(messages, **kwargs)
+
+
 def build_model() -> tuple[LiteLLMModel, str, str]:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
@@ -279,7 +298,7 @@ def build_model() -> tuple[LiteLLMModel, str, str]:
             )
             print(f"Connected successfully using {model_id}!")
             return (
-                LiteLLMModel(
+                ThrottledLiteLLMModel(
                     model_id=model_id,
                     api_key=key,
                     num_retries=3,
