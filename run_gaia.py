@@ -3,7 +3,7 @@ import os
 import re
 import time
 import requests
-from smolagents import CodeAgent, DuckDuckGoSearchTool, InferenceClientModel, VisitWebpageTool
+from smolagents import CodeAgent, DuckDuckGoSearchTool, OpenAIModel, VisitWebpageTool
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
 USERNAME = "abubakrb17"
@@ -44,9 +44,9 @@ def download_task_file(task_id: str, file_name: str) -> str | None:
             with open(local_path, "wb") as f:
                 f.write(resp.content)
             return local_path
-        print(f"[Warning] /files/{task_id} returned HTTP {resp.status_code}")
+        print(f"[Info] /files/{task_id} unavailable (HTTP {resp.status_code}); skipping attachment.")
     except Exception as e:
-        print(f"[Warning] Could not download file for {task_id}: {e}")
+        print(f"[Info] Could not download file for {task_id}: {e}")
     return None
 
 
@@ -62,19 +62,34 @@ def save_cache(cache: dict[str, str]) -> None:
         json.dump(cache, f, indent=2, ensure_ascii=False)
 
 
-def build_agent() -> CodeAgent:
-    hf_token = os.getenv("HF_TOKEN")
-    if not hf_token:
-        raise RuntimeError("HF_TOKEN environment variable is not set. Run: export HF_TOKEN='hf_...'")
-
-    model = InferenceClientModel(
-        model_id="Qwen/Qwen2.5-Coder-32B-Instruct",
-        token=hf_token,
-        provider="auto",
+def build_model() -> OpenAIModel:
+    if os.getenv("GEMINI_API_KEY"):
+        return OpenAIModel(
+            model_id="gemini-2.5-flash",
+            api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key=os.environ["GEMINI_API_KEY"],
+        )
+    if os.getenv("GROQ_API_KEY"):
+        return OpenAIModel(
+            model_id="llama-3.3-70b-versatile",
+            api_base="https://api.groq.com/openai/v1",
+            api_key=os.environ["GROQ_API_KEY"],
+        )
+    if os.getenv("OPENROUTER_API_KEY"):
+        return OpenAIModel(
+            model_id="qwen/qwen-2.5-coder-32b-instruct:free",
+            api_base="https://openrouter.ai/api/v1",
+            api_key=os.environ["OPENROUTER_API_KEY"],
+        )
+    raise RuntimeError(
+        "Set one API key before running: GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY."
     )
+
+
+def build_agent() -> CodeAgent:
     return CodeAgent(
         tools=[DuckDuckGoSearchTool(), VisitWebpageTool()],
-        model=model,
+        model=build_model(),
         additional_authorized_imports=[
             "pandas",
             "openpyxl",
@@ -87,7 +102,7 @@ def build_agent() -> CodeAgent:
             "os",
         ],
         planning_interval=3,
-        max_steps=12,
+        max_steps=10,
     )
 
 
@@ -132,7 +147,7 @@ def main() -> None:
         cache[task_id] = answer
         save_cache(cache)
         answers_payload.append({"task_id": task_id, "submitted_answer": answer})
-        time.sleep(2)
+        time.sleep(4)
 
     print(f"\nSubmitting {len(answers_payload)} answers for '{USERNAME}'...")
     submit_resp = requests.post(
