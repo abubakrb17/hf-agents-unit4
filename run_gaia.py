@@ -2,8 +2,9 @@ import json
 import os
 import re
 import time
+import litellm
 import requests
-from smolagents import CodeAgent, DuckDuckGoSearchTool, OpenAIModel, VisitWebpageTool
+from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, VisitWebpageTool
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
 USERNAME = "abubakrb17"
@@ -62,28 +63,43 @@ def save_cache(cache: dict[str, str]) -> None:
         json.dump(cache, f, indent=2, ensure_ascii=False)
 
 
-def build_model() -> OpenAIModel:
+def build_model() -> LiteLLMModel:
+    candidates: list[tuple[str, str]] = []
+
     if os.getenv("GEMINI_API_KEY"):
-        return OpenAIModel(
-            model_id="gemini-2.5-flash",
-            api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
-            api_key=os.environ["GEMINI_API_KEY"],
-        )
+        key = os.environ["GEMINI_API_KEY"].strip()
+        candidates.extend([
+            ("gemini/gemini-2.5-flash", key),
+            ("gemini/gemini-flash-latest", key),
+            ("gemini/gemini-3-flash", key),
+            ("vertex_ai/gemini-2.5-flash", key),
+            ("vertex_ai/gemini-2.0-flash", key),
+        ])
     if os.getenv("GROQ_API_KEY"):
-        return OpenAIModel(
-            model_id="llama-3.3-70b-versatile",
-            api_base="https://api.groq.com/openai/v1",
-            api_key=os.environ["GROQ_API_KEY"],
-        )
+        candidates.append(("groq/llama-3.3-70b-versatile", os.environ["GROQ_API_KEY"].strip()))
     if os.getenv("OPENROUTER_API_KEY"):
-        return OpenAIModel(
-            model_id="qwen/qwen-2.5-coder-32b-instruct:free",
-            api_base="https://openrouter.ai/api/v1",
-            api_key=os.environ["OPENROUTER_API_KEY"],
-        )
-    raise RuntimeError(
-        "Set one API key before running: GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY."
-    )
+        candidates.append(("openrouter/qwen/qwen-2.5-coder-32b-instruct:free", os.environ["OPENROUTER_API_KEY"].strip()))
+
+    if not candidates:
+        raise RuntimeError("Set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY before running.")
+
+    last_err = None
+    for model_id, api_key in candidates:
+        try:
+            print(f"Testing model {model_id}...")
+            litellm.completion(
+                model=model_id,
+                messages=[{"role": "user", "content": "Reply with OK"}],
+                api_key=api_key,
+                max_tokens=5,
+            )
+            print(f"Connected successfully using {model_id}!")
+            return LiteLLMModel(model_id=model_id, api_key=api_key)
+        except Exception as e:
+            print(f"  -> {model_id} failed: {e}")
+            last_err = e
+
+    raise RuntimeError(f"No candidate model succeeded. Last error: {last_err}")
 
 
 def build_agent() -> CodeAgent:
@@ -107,13 +123,14 @@ def build_agent() -> CodeAgent:
 
 
 def main() -> None:
+    agent = build_agent()
+
     print("Fetching evaluation questions...")
     resp = requests.get(f"{API_URL}/questions", timeout=20)
     resp.raise_for_status()
     questions = resp.json()
     print(f"Fetched {len(questions)} questions.")
 
-    agent = build_agent()
     cache = load_cache()
     answers_payload = []
 
