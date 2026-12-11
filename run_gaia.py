@@ -5,7 +5,6 @@ import time
 import litellm
 import requests
 from markdownify import markdownify as md
-from bs4 import BeautifulSoup
 from smolagents import CodeAgent, LiteLLMModel, tool
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
@@ -20,8 +19,8 @@ Rules for your execution and final_answer() call:
 1. Write ONLY ONE ```python code block per turn, then wait for its execution output before proceeding. Never write 'Thought:' inside a code block.
 2. Tool strategy:
    - For YouTube URLs, call watch_youtube_video(youtube_url, question) directly.
-   - For Wikipedia articles, revisions, sports stats, or biographical facts, use search_wikipedia(query) and fetch_webpage(url).
-   - For general web articles or papers, use web_search(query) and fetch_webpage(url).
+   - For Wikipedia articles, revisions, sports stats, or biographical facts, use search_wikipedia(query, lang="en") (use lang="pl" or "ja" for Polish/Japanese topics) and fetch_webpage(url).
+   - For general web articles, academic papers, or cast/filmography lookups, use web_search(query) and fetch_webpage(url).
    - If a local file path is provided in the prompt, inspect it with Python first.
 3. Return ONLY the exact requested value in final_answer()—no code blocks, no full sentences, no explanations, and NEVER write the words 'FINAL ANSWER'.
 4. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
@@ -31,38 +30,58 @@ Rules for your execution and final_answer() call:
 
 @tool
 def web_search(query: str) -> str:
-    """Searches the web and returns top titles, URLs, and snippets.
+    """Searches the web using Google Search and returns grounded facts and source URLs.
 
     Args:
-        query: Search keywords to look up on the web.
+        query: Search keywords or question to look up on the web.
     """
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return "Error: GEMINI_API_KEY is not set."
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": f"Search the web and provide exact factual details, names, numbers, and dates for: {query}"
+                    }
+                ]
+            }
+        ],
+        "tools": [{"google_search": {}}],
     }
-    try:
-        resp = requests.post(
-            "https://html.duckduckgo.com/html/",
-            data={"q": query},
-            headers=headers,
-            timeout=20,
-        )
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        results = []
-        for item in soup.select(".result")[:6]:
-            title_el = item.select_one(".result__a")
-            snippet_el = item.select_one(".result__snippet")
-            if not title_el:
-                continue
-            title = title_el.get_text(" ", strip=True)
-            href = title_el.get("href", "")
-            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
-            results.append(f"- {title} ({href}): {snippet}")
-        if results:
-            return "\n".join(results)
-        return f"No web results found for '{query}'."
-    except Exception as e:
-        return f"Web search error: {e}"
+    last_err = "Unknown error"
+    for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=45,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    cand = data["candidates"][0]
+                    text = "\n".join(
+                        p.get("text", "")
+                        for p in cand.get("content", {}).get("parts", [])
+                        if "text" in p
+                    ).strip()
+                    chunks = cand.get("groundingMetadata", {}).get("groundingChunks", [])
+                    urls = [c["web"]["uri"] for c in chunks if "web" in c and "uri" in c["web"]]
+                    if urls:
+                        text += "\n\nSources:\n" + "\n".join(dict.fromkeys(urls[:5]))
+                    return text or f"No web results found for '{query}'."
+                last_err = resp.text[:250]
+                if resp.status_code in (429, 503):
+                    time.sleep(2)
+                    continue
+                break
+            except Exception as e:
+                last_err = str(e)
+    return f"Web search error: {last_err}"
 
 
 @tool
@@ -87,15 +106,16 @@ def fetch_webpage(url: str) -> str:
 
 
 @tool
-def search_wikipedia(query: str) -> str:
-    """Searches English Wikipedia via the MediaWiki API and returns matching page titles, URLs, and snippets.
+def search_wikipedia(query: str, lang: str = "en") -> str:
+    """Searches Wikipedia via the MediaWiki API and returns matching page titles, URLs, and snippets.
 
     Args:
-        query: Search keywords or article title to look up on English Wikipedia.
+        query: Search keywords or article title to look up on Wikipedia.
+        lang: Two-letter Wikipedia language code such as 'en', 'pl', or 'ja'. Defaults to 'en'.
     """
     try:
         resp = requests.get(
-            "https://en.wikipedia.org/w/api.php",
+            f"https://{lang}.wikipedia.org/w/api.php",
             params={
                 "action": "query",
                 "list": "search",
@@ -109,11 +129,11 @@ def search_wikipedia(query: str) -> str:
         resp.raise_for_status()
         hits = resp.json().get("query", {}).get("search", [])
         if not hits:
-            return f"No English Wikipedia results found for '{query}'."
+            return f"No {lang}.wikipedia.org results found for '{query}'."
         lines = []
         for h in hits:
             title = h["title"]
-            page_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
+            page_url = f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"
             snippet = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
             lines.append(f"- {title} ({page_url}): {snippet}")
         return "\n".join(lines)
@@ -126,7 +146,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
     """Analyzes a public YouTube video's visual frames and audio track to answer a specific question.
 
     Args:
-        youtube_url: The full YouTube video URL (e.g., https://www.youtube.com/watch?v=...).
+        youtube_url: The full YouTube video URL (e.g., [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...).
         question: What to inspect, count, or transcribe in the video.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -148,7 +168,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
         for attempt in range(3):
             try:
                 resp = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                     timeout=90,
@@ -238,35 +258,36 @@ def save_cache(cache: dict[str, str]) -> None:
 
 
 def build_model() -> tuple[LiteLLMModel, str, str]:
-    candidates: list[tuple[str, str]] = []
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Set GEMINI_API_KEY before running.")
 
-    if os.getenv("GEMINI_API_KEY"):
-        key = os.environ["GEMINI_API_KEY"].strip()
-        candidates.extend([
-            ("gemini/gemini-3.5-flash-lite", key),
-            ("gemini/gemini-3-flash", key),
-            ("gemini/gemini-flash-latest", key),
-        ])
-    if os.getenv("GROQ_API_KEY"):
-        candidates.append(("groq/llama-3.3-70b-versatile", os.environ["GROQ_API_KEY"].strip()))
-    if os.getenv("OPENROUTER_API_KEY"):
-        candidates.append(("openrouter/qwen/qwen-2.5-coder-32b-instruct:free", os.environ["OPENROUTER_API_KEY"].strip()))
-
-    if not candidates:
-        raise RuntimeError("Set GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY before running.")
+    candidates = [
+        ("gemini/gemini-3.5-flash-lite", ["gemini/gemini-flash-latest"]),
+        ("gemini/gemini-flash-latest", []),
+    ]
 
     last_err = None
-    for model_id, api_key in candidates:
+    for model_id, fallbacks in candidates:
         try:
             print(f"Testing model {model_id}...")
             litellm.completion(
                 model=model_id,
                 messages=[{"role": "user", "content": "Reply with OK"}],
-                api_key=api_key,
+                api_key=key,
                 max_tokens=5,
             )
             print(f"Connected successfully using {model_id}!")
-            return LiteLLMModel(model_id=model_id, api_key=api_key, num_retries=5), model_id, api_key
+            return (
+                LiteLLMModel(
+                    model_id=model_id,
+                    api_key=key,
+                    num_retries=3,
+                    fallbacks=fallbacks,
+                ),
+                model_id,
+                key,
+            )
         except Exception as e:
             print(f"  -> {model_id} failed: {e}")
             last_err = e
@@ -291,7 +312,7 @@ def build_agent(model: LiteLLMModel) -> CodeAgent:
             "os",
         ],
         planning_interval=4,
-        max_steps=15,
+        max_steps=12,
     )
 
 
@@ -340,7 +361,7 @@ def main() -> None:
         cache[task_id] = answer
         save_cache(cache)
         answers_payload.append({"task_id": task_id, "submitted_answer": answer})
-        time.sleep(3)
+        time.sleep(2)
 
     print(f"\nSubmitting {len(answers_payload)} answers for '{USERNAME}'...")
     submit_resp = requests.post(
