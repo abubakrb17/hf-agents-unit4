@@ -7,12 +7,12 @@ import requests
 from markdownify import markdownify as md
 from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, tool
 
-API_URL = "[https://agents-course-unit4-scoring.hf.space](https://agents-course-unit4-scoring.hf.space)"
+API_URL = "https://agents-course-unit4-scoring.hf.space"
 USERNAME = "abubakrb17"
-AGENT_CODE_URL = "[https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4)"
+AGENT_CODE_URL = "https://github.com/abubakrb17/hf-agents-unit4"
 CACHE_FILE = "gaia_answers_cache.json"
 FILES_DIR = "gaia_files"
-USER_AGENT = "HFAgentsCourseBot/1.0 ([https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4))"
+USER_AGENT = "HFAgentsCourseBot/1.0 (https://github.com/abubakrb17/hf-agents-unit4)"
 
 SYSTEM_FORMAT_RULES = """You are a precise analytical assistant solving GAIA benchmark tasks.
 Rules for your execution and final_answer() call:
