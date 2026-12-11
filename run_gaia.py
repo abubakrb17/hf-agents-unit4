@@ -53,7 +53,7 @@ def _gemini_generate(parts: list[dict], use_search: bool = False, timeout: int =
             time.sleep(4.2)
             try:
                 resp = requests.post(
-                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                     timeout=timeout,
@@ -269,7 +269,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
     """Analyzes a public YouTube video's visual frames and audio track to answer a specific question.
 
     Args:
-        youtube_url: The full YouTube video URL (e.g., [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...).
+        youtube_url: The full YouTube video URL (e.g., https://www.youtube.com/watch?v=...).
         question: What to inspect, count, or transcribe in the video.
     """
     return _gemini_generate(
@@ -446,6 +446,7 @@ def build_agent(model: LiteLLMModel) -> CodeAgent:
         ],
         model=model,
         code_block_tags="markdown",
+        executor_kwargs={"timeout_seconds": 180},
         additional_authorized_imports=[
             "pandas",
             "openpyxl",
