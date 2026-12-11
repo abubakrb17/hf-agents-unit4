@@ -1,7 +1,8 @@
 smolagents[toolkit,litellm]>=1.26.0
+huggingface-hub>=0.31.2
 tenacity
-ddgs
 pandas
 openpyxl
 pypdf
+markdownify
 requests

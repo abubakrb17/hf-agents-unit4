@@ -1,10 +1,15 @@
+import base64
+import io
 import json
+import mimetypes
 import os
 import re
 import time
 import litellm
 import requests
+from huggingface_hub import hf_hub_download
 from markdownify import markdownify as md
+from pypdf import PdfReader
 from smolagents import CodeAgent, LiteLLMModel, tool
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
@@ -17,50 +22,41 @@ USER_AGENT = "HFAgentsCourseBot/1.0 (https://github.com/abubakrb17/hf-agents-uni
 SYSTEM_FORMAT_RULES = """You are a precise analytical assistant solving GAIA benchmark tasks.
 Rules for your execution and final_answer() call:
 1. Write ONLY ONE ```python code block per turn, then wait for its execution output before proceeding. Never write 'Thought:' inside a code block.
-2. Tool strategy:
-   - For YouTube URLs, call watch_youtube_video(youtube_url, question) directly.
-   - For Wikipedia articles, revisions, sports stats, or biographical facts, use search_wikipedia(query, lang="en") (use lang="pl" or "ja" for Polish/Japanese topics) and fetch_webpage(url).
-   - For general web articles, academic papers, or cast/filmography lookups, use web_search(query) and fetch_webpage(url).
-   - If a local file path is provided in the prompt, inspect it with Python first.
-3. Return ONLY the exact requested value in final_answer()—no code blocks, no full sentences, no explanations, and NEVER write the words 'FINAL ANSWER'.
-4. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
-5. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
+2. Tool strategy when a local file path is provided:
+   - Images (.png, .jpg, .webp): call analyze_image(file_path, question) to extract the exact board/diagram details, then verify with Python if needed.
+   - Audio (.mp3, .wav, .m4a): call analyze_audio(file_path, question) to get a verbatim transcript and exact answer.
+   - Spreadsheets (.xlsx, .xls): inspect sheet names and columns with pandas/openpyxl in Python.
+   - Code or text (.py, .txt, .csv, .json): call read_text_file(file_path) (do NOT call built-in open() directly, as it is restricted).
+   - PDFs (.pdf): inspect with pypdf.PdfReader(file_path) in Python.
+3. Tool strategy for web & Wikipedia tasks:
+   - YouTube URLs: call watch_youtube_video(youtube_url, question).
+   - Wikipedia articles, project pages, or categories: call search_wikipedia(query, lang="en") and fetch_webpage(url, keyword="").
+   - General web pages or academic papers: call web_search(query), fetch_webpage(url, keyword=""), or read_pdf_url(url).
+4. Return ONLY the exact requested value in final_answer()—no code blocks, no full sentences, no explanations, and NEVER write the words 'FINAL ANSWER'.
+5. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
+6. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
 """
 
 
-@tool
-def web_search(query: str) -> str:
-    """Searches the web using Google Search and returns grounded facts and source URLs.
-
-    Args:
-        query: Search keywords or question to look up on the web.
-    """
+def _gemini_generate(parts: list[dict], use_search: bool = False, timeout: int = 90) -> str:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "Error: GEMINI_API_KEY is not set."
 
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": f"Search the web and provide exact factual details, names, numbers, and dates for: {query}"
-                    }
-                ]
-            }
-        ],
-        "tools": [{"google_search": {}}],
-    }
-    time.sleep(4.5)
+    payload: dict = {"contents": [{"parts": parts}]}
+    if use_search:
+        payload["tools"] = [{"google_search": {}}]
+
     last_err = "Unknown error"
     for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
-        for attempt in range(2):
+        for attempt in range(3):
+            time.sleep(4.2)
             try:
                 resp = requests.post(
                     f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
-                    timeout=45,
+                    timeout=timeout,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -74,23 +70,108 @@ def web_search(query: str) -> str:
                     urls = [c["web"]["uri"] for c in chunks if "web" in c and "uri" in c["web"]]
                     if urls:
                         text += "\n\nSources:\n" + "\n".join(dict.fromkeys(urls[:5]))
-                    return text or f"No web results found for '{query}'."
-                last_err = resp.text[:250]
+                    return text
+                last_err = resp.text[:300]
                 if resp.status_code in (429, 503):
-                    time.sleep(45 if resp.status_code == 429 else 10)
+                    wait = 45 if resp.status_code == 429 else 10
+                    print(f"[Gemini API {resp.status_code}] Waiting {wait}s before retry...")
+                    time.sleep(wait)
                     continue
                 break
             except Exception as e:
                 last_err = str(e)
-    return f"Web search error: {last_err}"
+                time.sleep(3)
+    return f"Gemini API error: {last_err}"
 
 
 @tool
-def fetch_webpage(url: str) -> str:
+def read_text_file(file_path: str) -> str:
+    """Reads and returns the full text content of a local file (.py, .txt, .csv, .json, .md).
+
+    Args:
+        file_path: Path to the local file to read.
+    """
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()[:30000]
+    except Exception as e:
+        return f"Error reading {file_path}: {e}"
+
+
+@tool
+def analyze_image(file_path: str, question: str) -> str:
+    """Analyzes a local image file (.png, .jpg, .webp) with vision AI to answer a detailed question.
+
+    Args:
+        file_path: Path to the local image file.
+        question: Specific question about the image contents (e.g., chess pieces on every square, text, numbers).
+    """
+    try:
+        mime_type = mimetypes.guess_type(file_path)[0] or "image/png"
+        with open(file_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        return _gemini_generate(
+            [
+                {"inline_data": {"mime_type": mime_type, "data": b64}},
+                {"text": question},
+            ]
+        )
+    except Exception as e:
+        return f"Error analyzing image {file_path}: {e}"
+
+
+@tool
+def analyze_audio(file_path: str, question: str) -> str:
+    """Listens to a local audio file (.mp3, .wav, .m4a), transcribes every spoken word verbatim, and answers the question.
+
+    Args:
+        file_path: Path to the local audio file.
+        question: Specific question about what is spoken in the audio recording.
+    """
+    try:
+        mime_type = mimetypes.guess_type(file_path)[0] or "audio/mp3"
+        with open(file_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        prompt = (
+            "First provide a complete, word-for-word verbatim transcript of the entire audio recording. "
+            f"Then carefully answer this question based on the transcript:\n{question}"
+        )
+        return _gemini_generate(
+            [
+                {"inline_data": {"mime_type": mime_type, "data": b64}},
+                {"text": prompt},
+            ]
+        )
+    except Exception as e:
+        return f"Error analyzing audio {file_path}: {e}"
+
+
+@tool
+def web_search(query: str) -> str:
+    """Searches the web using Google Search and returns grounded facts and source URLs.
+
+    Args:
+        query: Search keywords or question to look up on the web.
+    """
+    return _gemini_generate(
+        [
+            {
+                "text": f"Search the web and provide exact factual details, names, numbers, dates, and URLs for: {query}"
+            }
+        ],
+        use_search=True,
+        timeout=45,
+    )
+
+
+@tool
+def fetch_webpage(url: str, keyword: str = "") -> str:
     """Fetches a webpage or API URL with a compliant User-Agent header and returns clean text/markdown.
+    If keyword is provided on a long page, returns sections matching that keyword instead of truncating at the top.
 
     Args:
         url: The full http or https URL to fetch.
+        keyword: Optional keyword or section name to jump to on long pages (e.g., 'Participating', '1977', 'Exercises').
     """
     try:
         resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=25)
@@ -101,17 +182,57 @@ def fetch_webpage(url: str) -> str:
         else:
             text = md(resp.text, heading_style="ATX")
             text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        return text[:25000]
+
+        if keyword:
+            matches = [m.start() for m in re.finditer(re.escape(keyword), text, re.IGNORECASE)]
+            if matches:
+                windows = []
+                last_end = -1
+                for pos in matches[:6]:
+                    start = max(0, pos - 1200)
+                    end = min(len(text), pos + 3500)
+                    if start < last_end:
+                        start = last_end
+                    if start < end:
+                        windows.append(text[start:end])
+                        last_end = end
+                return "\n\n[...]\n\n".join(windows)[:28000]
+        return text[:28000]
     except Exception as e:
         return f"Error fetching {url}: {e}"
 
 
 @tool
-def search_wikipedia(query: str, lang: str = "en") -> str:
-    """Searches Wikipedia via the MediaWiki API and returns matching page titles, URLs, and snippets.
+def read_pdf_url(url: str, keyword: str = "") -> str:
+    """Downloads a PDF from a URL (such as an arXiv paper) and extracts its text.
 
     Args:
-        query: Search keywords or article title to look up on Wikipedia.
+        url: Direct URL to a PDF file.
+        keyword: Optional keyword to filter relevant pages/sections (e.g., 'NASA', 'grant', 'Arendt').
+    """
+    try:
+        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
+        resp.raise_for_status()
+        reader = PdfReader(io.BytesIO(resp.content))
+        pages_text = [f"--- Page {i + 1} ---\n{page.extract_text() or ''}" for i, page in enumerate(reader.pages)]
+        full_text = "\n\n".join(pages_text)
+        if keyword:
+            matches = [m.start() for m in re.finditer(re.escape(keyword), full_text, re.IGNORECASE)]
+            if matches:
+                return "\n\n[...]\n\n".join(
+                    full_text[max(0, p - 1000): min(len(full_text), p + 2500)] for p in matches[:5]
+                )[:25000]
+        return full_text[:25000]
+    except Exception as e:
+        return f"Error reading PDF at {url}: {e}"
+
+
+@tool
+def search_wikipedia(query: str, lang: str = "en") -> str:
+    """Searches Wikipedia articles, project pages, and categories via the MediaWiki API.
+
+    Args:
+        query: Search keywords or page title to look up on Wikipedia.
         lang: Two-letter Wikipedia language code such as 'en', 'pl', or 'ja'. Defaults to 'en'.
     """
     try:
@@ -121,7 +242,8 @@ def search_wikipedia(query: str, lang: str = "en") -> str:
                 "action": "query",
                 "list": "search",
                 "srsearch": query,
-                "srlimit": 5,
+                "srnamespace": "0|4|14",
+                "srlimit": 6,
                 "format": "json",
             },
             headers={"User-Agent": USER_AGENT},
@@ -150,44 +272,12 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
         youtube_url: The full YouTube video URL (e.g., [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...).
         question: What to inspect, count, or transcribe in the video.
     """
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return "Error: GEMINI_API_KEY is not set for YouTube video inspection."
-
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"file_data": {"file_uri": youtube_url}},
-                    {"text": question},
-                ]
-            }
+    return _gemini_generate(
+        [
+            {"file_data": {"file_uri": youtube_url}},
+            {"text": question},
         ]
-    }
-    time.sleep(4.5)
-    last_err = "Unknown error"
-    for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
-        for attempt in range(3):
-            try:
-                resp = requests.post(
-                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=90,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    parts = data["candidates"][0]["content"]["parts"]
-                    return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-                last_err = resp.text[:300]
-                if resp.status_code in (429, 503):
-                    time.sleep(3 * (attempt + 1))
-                    continue
-                break
-            except Exception as e:
-                last_err = str(e)
-                time.sleep(2)
-    return f"Error analyzing YouTube video: {last_err}"
+    )
 
 
 def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "", api_key: str = "") -> str:
@@ -195,6 +285,7 @@ def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "
 
     if ("```" in text or "\n" in text) and model_id and api_key:
         try:
+            time.sleep(4.2)
             resp = litellm.completion(
                 model=model_id,
                 api_key=api_key,
@@ -224,26 +315,53 @@ def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "
 
 
 def is_valid_cached_answer(val: str) -> bool:
-    return bool(val) and val != "Unknown" and "```" not in val and "\n" not in val and not val.lstrip().startswith("#") and "Calling tools:" not in val
+    return (
+        bool(val)
+        and val != "Unknown"
+        and "```" not in val
+        and "\n" not in val
+        and not val.lstrip().startswith("#")
+        and "Calling tools:" not in val
+    )
 
 
 def download_task_file(task_id: str, file_name: str) -> str | None:
     if not file_name:
         return None
     os.makedirs(FILES_DIR, exist_ok=True)
-    local_path = os.path.join(FILES_DIR, f"{task_id}_{os.path.basename(file_name)}")
+    base_name = os.path.basename(file_name)
+    local_path = os.path.join(FILES_DIR, f"{task_id}_{base_name}")
     if os.path.exists(local_path):
         return local_path
 
+    # 1. Try the Unit 4 scoring Space endpoint first
     try:
         resp = requests.get(f"{API_URL}/files/{task_id}", timeout=20)
         if resp.status_code == 200:
             with open(local_path, "wb") as f:
                 f.write(resp.content)
             return local_path
-        print(f"[Info] /files/{task_id} unavailable (HTTP {resp.status_code}); skipping attachment.")
-    except Exception as e:
-        print(f"[Info] Could not download file for {task_id}: {e}")
+    except Exception:
+        pass
+
+    # 2. Fall back directly to gaia-benchmark/GAIA on Hugging Face Hub
+    hf_token = os.getenv("HF_TOKEN", "").strip() or None
+    for split_dir in ("2023/validation", "2023/test"):
+        try:
+            cached_path = hf_hub_download(
+                repo_id="gaia-benchmark/GAIA",
+                filename=f"{split_dir}/{base_name}",
+                repo_type="dataset",
+                token=hf_token,
+            )
+            with open(cached_path, "rb") as src, open(local_path, "wb") as dst:
+                dst.write(src.read())
+            print(f"[Info] Downloaded {base_name} from gaia-benchmark/GAIA ({split_dir}).")
+            return local_path
+        except Exception as e:
+            last_hf_err = e
+
+    print(f"[Warning] Could not fetch {base_name} from API or HF Hub: {locals().get('last_hf_err')}")
     return None
 
 
@@ -261,14 +379,14 @@ def save_cache(cache: dict[str, str]) -> None:
 
 class ThrottledLiteLLMModel(LiteLLMModel):
     def generate(self, messages, **kwargs):
-        time.sleep(4.5)
+        time.sleep(4.2)
         for attempt in range(4):
             try:
                 return super().generate(messages, **kwargs)
             except Exception as e:
                 err = str(e)
                 if "429" in err or "RESOURCE_EXHAUSTED" in err or "503" in err:
-                    wait = 45 if ("429" in err or "RESOURCE_EXHAUSTED" in err) else 12
+                    wait = 45 if ("429" in err or "RESOURCE_EXHAUSTED" in err) else 10
                     print(f"[RateLimit/503] Waiting {wait}s before retry ({attempt + 1}/4)...")
                     time.sleep(wait)
                 else:
@@ -301,7 +419,7 @@ def build_model() -> tuple[LiteLLMModel, str, str]:
                 ThrottledLiteLLMModel(
                     model_id=model_id,
                     api_key=key,
-                    num_retries=3,
+                    num_retries=2,
                     fallbacks=fallbacks,
                 ),
                 model_id,
@@ -316,7 +434,16 @@ def build_model() -> tuple[LiteLLMModel, str, str]:
 
 def build_agent(model: LiteLLMModel) -> CodeAgent:
     return CodeAgent(
-        tools=[search_wikipedia, web_search, fetch_webpage, watch_youtube_video],
+        tools=[
+            read_text_file,
+            analyze_image,
+            analyze_audio,
+            search_wikipedia,
+            web_search,
+            fetch_webpage,
+            read_pdf_url,
+            watch_youtube_video,
+        ],
         model=model,
         code_block_tags="markdown",
         additional_authorized_imports=[
@@ -363,7 +490,7 @@ def main() -> None:
         if local_file:
             file_hint = f"\nAttached file saved locally at: {local_file} (original name: {file_name})"
         elif file_name:
-            file_hint = f"\nNote: The attached file '{file_name}' is unavailable on the evaluation server (HTTP 404) and does not exist locally. Do not search local directories for it."
+            file_hint = f"\nNote: Attached file '{file_name}' could not be downloaded."
         else:
             file_hint = ""
 
@@ -380,7 +507,6 @@ def main() -> None:
         cache[task_id] = answer
         save_cache(cache)
         answers_payload.append({"task_id": task_id, "submitted_answer": answer})
-        time.sleep(2)
 
     print(f"\nSubmitting {len(answers_payload)} answers for '{USERNAME}'...")
     submit_resp = requests.post(
