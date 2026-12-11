@@ -5,7 +5,8 @@ import time
 import litellm
 import requests
 from markdownify import markdownify as md
-from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, tool
+from bs4 import BeautifulSoup
+from smolagents import CodeAgent, LiteLLMModel, tool
 
 API_URL = "https://agents-course-unit4-scoring.hf.space"
 USERNAME = "abubakrb17"
@@ -26,6 +27,42 @@ Rules for your execution and final_answer() call:
 4. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
 5. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
 """
+
+
+@tool
+def web_search(query: str) -> str:
+    """Searches the web and returns top titles, URLs, and snippets.
+
+    Args:
+        query: Search keywords to look up on the web.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query},
+            headers=headers,
+            timeout=20,
+        )
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        results = []
+        for item in soup.select(".result")[:6]:
+            title_el = item.select_one(".result__a")
+            snippet_el = item.select_one(".result__snippet")
+            if not title_el:
+                continue
+            title = title_el.get_text(" ", strip=True)
+            href = title_el.get("href", "")
+            snippet = snippet_el.get_text(" ", strip=True) if snippet_el else ""
+            results.append(f"- {title} ({href}): {snippet}")
+        if results:
+            return "\n".join(results)
+        return f"No web results found for '{query}'."
+    except Exception as e:
+        return f"Web search error: {e}"
 
 
 @tool
@@ -239,7 +276,7 @@ def build_model() -> tuple[LiteLLMModel, str, str]:
 
 def build_agent(model: LiteLLMModel) -> CodeAgent:
     return CodeAgent(
-        tools=[search_wikipedia, fetch_webpage, watch_youtube_video, DuckDuckGoSearchTool()],
+        tools=[search_wikipedia, web_search, fetch_webpage, watch_youtube_video],
         model=model,
         code_block_tags="markdown",
         additional_authorized_imports=[
