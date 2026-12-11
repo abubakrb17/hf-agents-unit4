@@ -6,9 +6,9 @@ import litellm
 import requests
 from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, VisitWebpageTool
 
-API_URL = "[https://agents-course-unit4-scoring.hf.space](https://agents-course-unit4-scoring.hf.space)"
+API_URL = "https://agents-course-unit4-scoring.hf.space"
 USERNAME = "abubakrb17"
-AGENT_CODE_URL = "[https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4)"
+AGENT_CODE_URL = "https://github.com/abubakrb17/hf-agents-unit4"
 CACHE_FILE = "gaia_answers_cache.json"
 FILES_DIR = "gaia_files"
 
