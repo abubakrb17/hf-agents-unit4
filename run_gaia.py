@@ -6,18 +6,19 @@ import litellm
 import requests
 from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, VisitWebpageTool
 
-API_URL = "https://agents-course-unit4-scoring.hf.space"
+API_URL = "[https://agents-course-unit4-scoring.hf.space](https://agents-course-unit4-scoring.hf.space)"
 USERNAME = "abubakrb17"
-AGENT_CODE_URL = "https://github.com/abubakrb17/hf-agents-unit4"
+AGENT_CODE_URL = "[https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4)"
 CACHE_FILE = "gaia_answers_cache.json"
 FILES_DIR = "gaia_files"
 
 SYSTEM_FORMAT_RULES = """You are a precise analytical assistant solving GAIA benchmark tasks.
-Rules for your final_answer() call:
-1. Return ONLY the exact requested value—no full sentences, no explanations, no markdown formatting, and NEVER write the words 'FINAL ANSWER'.
-2. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
-3. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
-4. If a local file path is provided in the prompt, inspect it with Python first before searching the web.
+Rules for your execution and final_answer() call:
+1. Write ONLY ONE ```python code block per turn, then wait for its execution output before proceeding. Never write 'Thought:' inside a code block.
+2. Return ONLY the exact requested value in final_answer()—no full sentences, no explanations, no markdown formatting, and NEVER write the words 'FINAL ANSWER'.
+3. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
+4. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
+5. If a local file path is provided in the prompt, inspect it with Python first before searching the web.
 """
 
 
@@ -69,11 +70,9 @@ def build_model() -> LiteLLMModel:
     if os.getenv("GEMINI_API_KEY"):
         key = os.environ["GEMINI_API_KEY"].strip()
         candidates.extend([
-            ("gemini/gemini-2.5-flash", key),
-            ("gemini/gemini-flash-latest", key),
+            ("gemini/gemini-3.5-flash-lite", key),
             ("gemini/gemini-3-flash", key),
-            ("vertex_ai/gemini-2.5-flash", key),
-            ("vertex_ai/gemini-2.0-flash", key),
+            ("gemini/gemini-flash-latest", key),
         ])
     if os.getenv("GROQ_API_KEY"):
         candidates.append(("groq/llama-3.3-70b-versatile", os.environ["GROQ_API_KEY"].strip()))
@@ -94,7 +93,7 @@ def build_model() -> LiteLLMModel:
                 max_tokens=5,
             )
             print(f"Connected successfully using {model_id}!")
-            return LiteLLMModel(model_id=model_id, api_key=api_key)
+            return LiteLLMModel(model_id=model_id, api_key=api_key, num_retries=5)
         except Exception as e:
             print(f"  -> {model_id} failed: {e}")
             last_err = e
@@ -106,6 +105,7 @@ def build_agent() -> CodeAgent:
     return CodeAgent(
         tools=[DuckDuckGoSearchTool(), VisitWebpageTool()],
         model=build_model(),
+        code_block_tags="markdown",
         additional_authorized_imports=[
             "pandas",
             "openpyxl",
@@ -164,7 +164,7 @@ def main() -> None:
         cache[task_id] = answer
         save_cache(cache)
         answers_payload.append({"task_id": task_id, "submitted_answer": answer})
-        time.sleep(4)
+        time.sleep(3)
 
     print(f"\nSubmitting {len(answers_payload)} answers for '{USERNAME}'...")
     submit_resp = requests.post(
