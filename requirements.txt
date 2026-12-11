@@ -1,4 +1,5 @@
 smolagents[toolkit,litellm]>=1.26.0
+tenacity
 ddgs
 pandas
 openpyxl

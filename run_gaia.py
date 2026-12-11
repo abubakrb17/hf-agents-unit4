@@ -58,7 +58,7 @@ def search_wikipedia(query: str) -> str:
     """
     try:
         resp = requests.get(
-            "https://en.wikipedia.org/w/api.php",
+            "[https://en.wikipedia.org/w/api.php](https://en.wikipedia.org/w/api.php)",
             params={
                 "action": "query",
                 "list": "search",
@@ -76,7 +76,7 @@ def search_wikipedia(query: str) -> str:
         lines = []
         for h in hits:
             title = h["title"]
-            page_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
+            page_url = f"[https://en.wikipedia.org/wiki/](https://en.wikipedia.org/wiki/){title.replace(' ', '_')}"
             snippet = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
             lines.append(f"- {title} ({page_url}): {snippet}")
         return "\n".join(lines)
@@ -89,7 +89,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
     """Analyzes a public YouTube video's visual frames and audio track to answer a specific question.
 
     Args:
-        youtube_url: The full YouTube video URL (e.g., https://www.youtube.com/watch?v=...).
+        youtube_url: The full YouTube video URL (e.g., [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...).
         question: What to inspect, count, or transcribe in the video.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -106,27 +106,34 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
             }
         ]
     }
+    last_err = "Unknown error"
     for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
-        try:
-            resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=payload,
-                timeout=90,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                parts = data["candidates"][0]["content"]["parts"]
-                return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
-        except Exception as e:
-            last_err = e
-    return f"Error analyzing YouTube video: {locals().get('last_err', resp.text[:300])}"
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=90,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    parts = data["candidates"][0]["content"]["parts"]
+                    return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+                last_err = resp.text[:300]
+                if resp.status_code in (429, 503):
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                break
+            except Exception as e:
+                last_err = str(e)
+                time.sleep(2)
+    return f"Error analyzing YouTube video: {last_err}"
 
 
 def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "", api_key: str = "") -> str:
     text = str(raw_answer).strip()
 
-    # If max_steps fallback returned a code block or multi-line reasoning, distill it to a single exact value
     if ("```" in text or "\n" in text) and model_id and api_key:
         try:
             resp = litellm.completion(
@@ -276,11 +283,13 @@ def main() -> None:
 
         print(f"\n[{idx}/{len(questions)}] Running task {task_id}...")
         local_file = download_task_file(task_id, file_name)
-        file_hint = (
-            f"\nAttached file saved locally at: {local_file} (original name: {file_name})"
-            if local_file
-            else ""
-        )
+        if local_file:
+            file_hint = f"\nAttached file saved locally at: {local_file} (original name: {file_name})"
+        elif file_name:
+            file_hint = f"\nNote: The attached file '{file_name}' is unavailable on the evaluation server (HTTP 404) and does not exist locally. Do not search local directories for it."
+        else:
+            file_hint = ""
+
         prompt = f"{SYSTEM_FORMAT_RULES}\n\nQuestion: {question_text}{file_hint}"
 
         try:
