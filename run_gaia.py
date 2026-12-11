@@ -4,32 +4,161 @@ import re
 import time
 import litellm
 import requests
-from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, VisitWebpageTool
+from markdownify import markdownify as md
+from smolagents import CodeAgent, DuckDuckGoSearchTool, LiteLLMModel, tool
 
-API_URL = "https://agents-course-unit4-scoring.hf.space"
+API_URL = "[https://agents-course-unit4-scoring.hf.space](https://agents-course-unit4-scoring.hf.space)"
 USERNAME = "abubakrb17"
-AGENT_CODE_URL = "https://github.com/abubakrb17/hf-agents-unit4"
+AGENT_CODE_URL = "[https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4)"
 CACHE_FILE = "gaia_answers_cache.json"
 FILES_DIR = "gaia_files"
+USER_AGENT = "HFAgentsCourseBot/1.0 ([https://github.com/abubakrb17/hf-agents-unit4](https://github.com/abubakrb17/hf-agents-unit4))"
 
 SYSTEM_FORMAT_RULES = """You are a precise analytical assistant solving GAIA benchmark tasks.
 Rules for your execution and final_answer() call:
 1. Write ONLY ONE ```python code block per turn, then wait for its execution output before proceeding. Never write 'Thought:' inside a code block.
-2. Return ONLY the exact requested value in final_answer()—no full sentences, no explanations, no markdown formatting, and NEVER write the words 'FINAL ANSWER'.
-3. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
-4. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
-5. If a local file path is provided in the prompt, inspect it with Python first before searching the web.
+2. Tool strategy:
+   - For YouTube URLs, call watch_youtube_video(youtube_url, question) directly.
+   - For Wikipedia articles, revisions, sports stats, or biographical facts, use search_wikipedia(query) and fetch_webpage(url).
+   - For general web articles or papers, use web_search(query) and fetch_webpage(url).
+   - If a local file path is provided in the prompt, inspect it with Python first.
+3. Return ONLY the exact requested value in final_answer()—no code blocks, no full sentences, no explanations, and NEVER write the words 'FINAL ANSWER'.
+4. If the answer is a number, follow any rounding or unit instructions strictly; otherwise write plain digits without commas unless requested.
+5. If the answer is a comma-separated list, follow the exact ordering and capitalization requested (e.g., 'apple, banana, cherry').
 """
 
 
-def clean_exact_answer(raw_answer: object) -> str:
+@tool
+def fetch_webpage(url: str) -> str:
+    """Fetches a webpage or API URL with a compliant User-Agent header and returns clean text/markdown.
+
+    Args:
+        url: The full http or https URL to fetch.
+    """
+    try:
+        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=25)
+        resp.raise_for_status()
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if "json" in content_type or "text/plain" in content_type:
+            text = resp.text
+        else:
+            text = md(resp.text, heading_style="ATX")
+            text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        return text[:25000]
+    except Exception as e:
+        return f"Error fetching {url}: {e}"
+
+
+@tool
+def search_wikipedia(query: str) -> str:
+    """Searches English Wikipedia via the MediaWiki API and returns matching page titles, URLs, and snippets.
+
+    Args:
+        query: Search keywords or article title to look up on English Wikipedia.
+    """
+    try:
+        resp = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": query,
+                "srlimit": 5,
+                "format": "json",
+            },
+            headers={"User-Agent": USER_AGENT},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        hits = resp.json().get("query", {}).get("search", [])
+        if not hits:
+            return f"No English Wikipedia results found for '{query}'."
+        lines = []
+        for h in hits:
+            title = h["title"]
+            page_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
+            snippet = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
+            lines.append(f"- {title} ({page_url}): {snippet}")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Wikipedia search error: {e}"
+
+
+@tool
+def watch_youtube_video(youtube_url: str, question: str) -> str:
+    """Analyzes a public YouTube video's visual frames and audio track to answer a specific question.
+
+    Args:
+        youtube_url: The full YouTube video URL (e.g., https://www.youtube.com/watch?v=...).
+        question: What to inspect, count, or transcribe in the video.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return "Error: GEMINI_API_KEY is not set for YouTube video inspection."
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"file_data": {"file_uri": youtube_url}},
+                    {"text": question},
+                ]
+            }
+        ]
+    }
+    for model_name in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=90,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+        except Exception as e:
+            last_err = e
+    return f"Error analyzing YouTube video: {locals().get('last_err', resp.text[:300])}"
+
+
+def clean_exact_answer(raw_answer: object, question: str = "", model_id: str = "", api_key: str = "") -> str:
     text = str(raw_answer).strip()
+
+    # If max_steps fallback returned a code block or multi-line reasoning, distill it to a single exact value
+    if ("```" in text or "\n" in text) and model_id and api_key:
+        try:
+            resp = litellm.completion(
+                model=model_id,
+                api_key=api_key,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            "Extract ONLY the final concise exact-match answer from the agent trace below. "
+                            "Output nothing else—no code, no explanation, no quotes, no 'FINAL ANSWER'.\n\n"
+                            f"Question: {question}\n\nAgent output:\n{text}"
+                        ),
+                    }
+                ],
+                max_tokens=100,
+            )
+            text = resp.choices[0].message.content.strip()
+        except Exception:
+            pass
+
+    text = re.sub(r"^```[a-zA-Z]*\n?|```$", "", text).strip()
     text = re.sub(r"^(final\s*answer\s*[:\-]?\s*)", "", text, flags=re.IGNORECASE).strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
         text = text[1:-1].strip()
     if text.endswith(".") and not re.match(r"^[A-Z]\.$", text):
         text = text[:-1].strip()
     return text
+
+
+def is_valid_cached_answer(val: str) -> bool:
+    return bool(val) and val != "Unknown" and "```" not in val and "\n" not in val
 
 
 def download_task_file(task_id: str, file_name: str) -> str | None:
@@ -64,7 +193,7 @@ def save_cache(cache: dict[str, str]) -> None:
         json.dump(cache, f, indent=2, ensure_ascii=False)
 
 
-def build_model() -> LiteLLMModel:
+def build_model() -> tuple[LiteLLMModel, str, str]:
     candidates: list[tuple[str, str]] = []
 
     if os.getenv("GEMINI_API_KEY"):
@@ -93,7 +222,7 @@ def build_model() -> LiteLLMModel:
                 max_tokens=5,
             )
             print(f"Connected successfully using {model_id}!")
-            return LiteLLMModel(model_id=model_id, api_key=api_key, num_retries=5)
+            return LiteLLMModel(model_id=model_id, api_key=api_key, num_retries=5), model_id, api_key
         except Exception as e:
             print(f"  -> {model_id} failed: {e}")
             last_err = e
@@ -101,10 +230,10 @@ def build_model() -> LiteLLMModel:
     raise RuntimeError(f"No candidate model succeeded. Last error: {last_err}")
 
 
-def build_agent() -> CodeAgent:
+def build_agent(model: LiteLLMModel) -> CodeAgent:
     return CodeAgent(
-        tools=[DuckDuckGoSearchTool(), VisitWebpageTool()],
-        model=build_model(),
+        tools=[search_wikipedia, fetch_webpage, watch_youtube_video, DuckDuckGoSearchTool()],
+        model=model,
         code_block_tags="markdown",
         additional_authorized_imports=[
             "pandas",
@@ -117,13 +246,14 @@ def build_agent() -> CodeAgent:
             "datetime",
             "os",
         ],
-        planning_interval=3,
-        max_steps=10,
+        planning_interval=4,
+        max_steps=15,
     )
 
 
 def main() -> None:
-    agent = build_agent()
+    model, model_id, api_key = build_model()
+    agent = build_agent(model)
 
     print("Fetching evaluation questions...")
     resp = requests.get(f"{API_URL}/questions", timeout=20)
@@ -139,7 +269,7 @@ def main() -> None:
         question_text = item["question"]
         file_name = item.get("file_name", "")
 
-        if task_id in cache and cache[task_id] not in ("", "Unknown"):
+        if task_id in cache and is_valid_cached_answer(cache[task_id]):
             print(f"[{idx}/{len(questions)}] Using cached answer for {task_id}: {cache[task_id]}")
             answers_payload.append({"task_id": task_id, "submitted_answer": cache[task_id]})
             continue
@@ -155,7 +285,7 @@ def main() -> None:
 
         try:
             raw_output = agent.run(prompt)
-            answer = clean_exact_answer(raw_output)
+            answer = clean_exact_answer(raw_output, question_text, model_id, api_key)
         except Exception as e:
             print(f"[Error] Task {task_id} failed: {e}")
             answer = "Unknown"
