@@ -58,7 +58,7 @@ def search_wikipedia(query: str) -> str:
     """
     try:
         resp = requests.get(
-            "[https://en.wikipedia.org/w/api.php](https://en.wikipedia.org/w/api.php)",
+            "https://en.wikipedia.org/w/api.php",
             params={
                 "action": "query",
                 "list": "search",
@@ -76,7 +76,7 @@ def search_wikipedia(query: str) -> str:
         lines = []
         for h in hits:
             title = h["title"]
-            page_url = f"[https://en.wikipedia.org/wiki/](https://en.wikipedia.org/wiki/){title.replace(' ', '_')}"
+            page_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
             snippet = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
             lines.append(f"- {title} ({page_url}): {snippet}")
         return "\n".join(lines)
@@ -89,7 +89,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
     """Analyzes a public YouTube video's visual frames and audio track to answer a specific question.
 
     Args:
-        youtube_url: The full YouTube video URL (e.g., [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)...).
+        youtube_url: The full YouTube video URL (e.g., https://www.youtube.com/watch?v=...).
         question: What to inspect, count, or transcribe in the video.
     """
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -111,7 +111,7 @@ def watch_youtube_video(youtube_url: str, question: str) -> str:
         for attempt in range(3):
             try:
                 resp = requests.post(
-                    f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model_name}:generateContent",
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
                     timeout=90,
