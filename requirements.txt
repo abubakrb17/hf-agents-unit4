@@ -1,0 +1,6 @@
+smolagents[toolkit]>=1.26.0
+ddgs
+pandas
+openpyxl
+pypdf
+requests
